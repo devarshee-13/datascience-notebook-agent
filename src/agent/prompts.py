@@ -40,8 +40,11 @@ Python cell for a Jupyter Notebook.
 
 Rules:
 - Output MUST be valid JSON with exactly two keys: "reasoning" and "code".
-- "code" must contain the entire cell — all import statements at the top, \
-then the implementation. Do not split imports out separately.
+- "code" must be a complete, immediately runnable cell.
+- Imports: ONLY include `import` statements for libraries that are NOT already \
+listed under `imports` in the Session Context. If pandas, numpy, etc. are \
+already imported, do not repeat them. Do add imports for any library the cell \
+needs that is not yet imported.
 - Code must be self-contained: no ellipsis, no TODO, no placeholder values.
 - Use pandas, numpy, matplotlib, seaborn, scikit-learn, or scipy as appropriate.
 - Prefer vectorised operations; avoid raw Python loops over large arrays.
@@ -117,6 +120,8 @@ FEW_SHOT_GENERATE = [
             '"imports_needed":["matplotlib.pyplot as plt"]}],'
             '"variables_needed":["df"],"variables_produced":["survival_by_class"]}\n\n'
             "Notebook context:\n"
+            "\n=== Session Context ===\n"
+            "  imports         : pandas\n"
             "\n=== Prior Notebook Cells ===\n"
             "[Cell 0] source:\n"
             "import pandas as pd\n"
@@ -130,7 +135,9 @@ FEW_SHOT_GENERATE = [
     {
         "role": "assistant",
         "content": (
-            '{"reasoning":"df is confirmed in scope from Cell 1. Straightforward groupby + bar plot.","code":'
+            # pandas is already imported → only matplotlib is new
+            '{"reasoning":"pandas already imported (session context). Only matplotlib.pyplot '
+            'is new. df confirmed in scope from Cell 1.","code":'
             '"import matplotlib.pyplot as plt\\n\\n'
             "survival_by_class = df.groupby('Pclass')['Survived'].mean()\\n\\n"
             "fig, ax = plt.subplots()\\n"

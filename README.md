@@ -1,111 +1,256 @@
 # DS Notebook Agent
 
-LangGraph agentic pipeline for data science notebook assistance.  
-Fine-tunes **Qwen/Qwen3-4B** via QLoRA and wraps it in a  
-**Plan → Generate → Execute → Debug** loop with structured Pydantic outputs.
+A LangGraph agentic pipeline that helps data scientists write notebook code through natural language. The agent understands your current notebook state — loaded DataFrames, prior cell outputs, imported libraries — and generates, executes, and self-debugs Python cells in response to plain-English queries.
+
+Supports **Qwen3-4B** (base or QLoRA fine-tuned) served via **mlx-lm** on Apple Silicon or **vllm** on Linux/CUDA.
 
 ---
 
-## Repo layout
+## How it works
+
+### Agent graph
+
+Every query passes through a fixed five-node LangGraph pipeline:
 
 ```
-ds-notebook-agent/
-├── pyproject.toml               # uv-managed deps
-├── .env.example                 # copy → .env
-├── scripts/
-│   ├── start.sh                 # ONE-COMMAND startup (vllm + API + UI)
-│   ├── serve_model.sh           # vllm OpenAI-compat server for Qwen3-4B
-│   └── build_sandbox.sh         # build Apptainer .sif (cluster only)
-├── src/
-│   ├── agent/
-│   │   ├── state.py             # LangGraph AgentState
-│   │   ├── schemas.py           # Pydantic I/O schemas
-│   │   ├── prompts.py           # system prompts + few-shot examples
-│   │   ├── sandbox.py           # subprocess / Apptainer code executor
-│   │   ├── nodes.py             # plan / generate / execute / debug nodes
-│   │   └── graph.py             # compiled LangGraph graph
-│   ├── api/
-│   │   ├── main.py              # FastAPI server
-│   │   └── models.py            # API request/response models
-│   └── ui/
-│       └── terminal.py          # Rich terminal UI
-├── fine_tuning/
-│   ├── prepare_data.py          # filter + format jupyter-agent-dataset
-│   ├── train.py                 # QLoRA SFTTrainer
-│   └── config.yaml              # all hyperparameters
-├── sandbox/
-│   └── Apptainer.def            # frozen Python 3.10 container
-├── examples/
-│   └── titanic_eda.py           # sample E2E use case (Titanic EDA)
-└── tests/
-    └── test_agent.py            # unit + integration tests
+User query
+    │
+    ▼
+build_context   ← scans prior cells for imports/variables/data sources;
+    │             calls LLM to classify intent + suggest libraries
+    ▼
+plan            ← LLM produces a structured AgentPlan (ordered steps,
+    │             variables needed/produced)
+    ▼
+generate        ← LLM writes a complete Python cell; only adds imports
+    │             for libraries not already in the session
+    ▼
+execute         ← subprocess sandbox replays all prior cells first,
+    │             then runs the new cell (60 s / 2 GB cap)
+    │
+  success? ──yes──► append cell to session history → return to caller
+    │
+    no (≤ 3 retries)
+    │
+    ▼
+debug           ← LLM reads the traceback + notebook context,
+    │             diagnoses root cause, rewrites the cell
+    └──────────────► execute (retry loop)
 ```
+
+**`execute: false` (dry-run mode)** — the graph short-circuits after `generate` and returns the code without running it. Used by the Jupyter magic so the user executes the cell themselves in their kernel, with full access to all their variables.
+
+### Session state
+
+Each session keeps a list of `NotebookCell` objects — source, stdout, stderr, success flag. Every subsequent query:
+
+- Replays prior successful cells in the sandbox so variables are in scope
+- Includes prior cell outputs (stdout / expression reprs) in the LLM prompt so the model knows exact column names, shapes, and dtypes
+- Skips re-importing libraries already present in the session
+
+---
+
+## User experience
+
+### Option A — Jupyter notebook (recommended)
+
+Load the magic extension once per kernel session, then type queries inline:
+
+```python
+# Cell 1 — load extension
+%load_ext src.agent.magic
+```
+
+```python
+# Cell 2 — your normal analysis code
+import pandas as pd
+df = pd.read_csv('../data/churn.csv')
+print(df.shape)
+print(df.dtypes)
+```
+
+```python
+# Cell 3 — ask the agent
+%agent plot churn rate by contract type as a bar chart
+```
+
+The agent sees Cell 2's source *and* its printed output (column names, dtypes), generates a cell, and inserts it directly below as an editable cell ready to run. You stay in control — review the code, tweak it if needed, then execute it in your kernel where `df` is already defined.
+
+```python
+# Additional magic commands
+%agent_reset    # start a fresh agent session (kernel namespace unchanged)
+%agent_status   # show current session ID and cells synced
+```
+
+**`notebooks/churn_analysis.ipynb`** — pre-built demo notebook using `churn.csv`. Run cells top-to-bottom then experiment with `%agent` queries.
+
+**`notebooks/agent_interactive.ipynb`** — lower-level helper using plain `ask()` / `seed()` functions if you prefer not to use the magic extension.
+
+### Option B — Terminal UI
+
+```bash
+bash scripts/start.sh
+```
+
+An interactive REPL with syntax-highlighted output. The agent executes generated code in a sandbox and shows stdout inline.
+
+```
+Query: my data is in data/aita_results.csv, load it and explore author_gender counts
+
+✓ Done
+╭── Generated Cell ──────────────────────────────────────────────╮
+│  import pandas as pd                                           │
+│  df = pd.read_csv('data/aita_results.csv')                    │
+│  print(df['author_gender'].value_counts())                     │
+╰────────────────────────────────────────────────────────────────╯
+╭── stdout ──────────────────────────────────────────────────────╮
+│  male                  33                                      │
+│  female                31                                      │
+│  unknown/non-binary    16                                      │
+╰────────────────────────────────────────────────────────────────╯
+
+Query: now show that as a bar chart
+✓ Done   ← agent knows df and author_gender are already in scope
+```
+
+Terminal commands: `:history`, `:context`, `:clear`, `:quit`.
 
 ---
 
 ## Quick start
 
-### 1. Install deps
+### 1. Install
 
 ```bash
-# requires Python 3.10 and uv
+# requires Python 3.10+ and uv
 pip install uv
 cd ds-notebook-agent
-uv sync
+uv sync           # core deps
+uv sync --extra dev   # adds pytest, jupyterlab, ruff, mypy
 ```
 
 ### 2. Configure
 
 ```bash
 cp .env.example .env
-# edit .env — set VLLM_MODEL, ports, etc.
+# defaults work out of the box — edit only if using non-standard ports
 ```
 
-### 3. Start everything
+Key settings in `.env`:
+
+| Variable | Default | Description |
+|---|---|---|
+| `MLX_MODEL` | `mlx-community/Qwen3-4B-8bit` | Model for Apple Silicon |
+| `VLLM_MODEL` | `Qwen/Qwen3-4B` | Model for Linux/CUDA |
+| `VLLM_BASE_URL` | `http://localhost:8001/v1` | Model server URL |
+| `AGENT_API_PORT` | `8000` | FastAPI server port |
+| `SANDBOX_TIMEOUT` | `60` | Max seconds per cell execution |
+| `MAX_DEBUG_ATTEMPTS` | `3` | Debug retries before giving up |
+| `LORA_ADAPTER_PATH` | _(empty)_ | Path to fine-tuned LoRA adapter |
+
+### 3. Start everything (terminal UI)
 
 ```bash
 bash scripts/start.sh
 ```
 
-This launches (in order):
-1. **vllm** serving `Qwen/Qwen3-4B` on port 8001
-2. **FastAPI** agent API on port 8000
-3. **Terminal UI** — type queries interactively
+Starts in order: model server → FastAPI agent API → terminal UI. Ctrl-C shuts everything down cleanly.
 
-### 4. Run the Titanic sample
+### 4. Start for Jupyter
 
 ```bash
-# while start.sh is running in another terminal
-uv run python examples/titanic_eda.py
+# Terminal 1 — model server + API
+bash scripts/serve_model.sh &
+uv run uvicorn src.api.main:app --port 8000
+
+# Terminal 2 — JupyterLab
+uv run jupyter lab notebooks/
 ```
 
 ---
 
-## Agent workflow
+## Repository layout
 
 ```
-User query
-    │
-    ▼
-extract_schemas   ← auto-detect DataFrames from prior cells
-    │
-    ▼
-plan              ← structured AgentPlan (JSON / Pydantic)
-    │
-    ▼
-generate          ← GeneratedCell with imports + code
-    │
-    ▼
-execute           ← subprocess sandbox (30s timeout, 2GB cap)
-    │
-  success? ──yes──► append cell to session → done
-    │
-    no (≤3 retries)
-    │
-    ▼
-debug             ← DebugPatch: diagnose stderr → rewrite cell
-    │
-    └──────────────► execute (retry)
+ds-notebook-agent/
+│
+├── .env.example                 # config template — copy to .env
+├── pyproject.toml               # uv-managed deps (core + train + dev extras)
+│
+├── scripts/
+│   ├── start.sh                 # one-command startup: model server + API + terminal UI
+│   │                            #   phase 1: waits for HTTP server to bind
+│   │                            #   phase 2: waits for a real inference response
+│   │                            #            (the only reliable "weights loaded" signal)
+│   ├── serve_model.sh           # hardware-aware model server launcher
+│   │                            #   macOS arm64  → mlx_lm.server (8-bit quantised)
+│   │                            #   Linux CUDA   → vllm serve
+│   │                            #   Linux ROCm   → vllm serve
+│   └── build_sandbox.sh         # builds Apptainer .sif for cluster deployment
+│
+├── src/
+│   ├── agent/
+│   │   ├── state.py             # AgentState TypedDict — the single object passed
+│   │   │                        #   between all LangGraph nodes
+│   │   ├── schemas.py           # Pydantic I/O schemas:
+│   │   │                        #   QueryIntent, SessionContext, AgentPlan,
+│   │   │                        #   GeneratedCell, DebugPatch, NotebookCell,
+│   │   │                        #   ExecutionResult, DataFrameSchema
+│   │   ├── prompts.py           # system prompts + few-shot examples for each node;
+│   │   │                        #   build_notebook_context() renders session state
+│   │   │                        #   (prior cells, stdout, schemas) into a prompt string
+│   │   ├── nodes.py             # async node functions:
+│   │   │                        #   build_context_node — regex scan + LLM intent inference
+│   │   │                        #   plan_node          — structured AgentPlan from LLM
+│   │   │                        #   generate_node      — Python cell from plan + context
+│   │   │                        #   execute_node       — runs sandbox, appends cell on success
+│   │   │                        #   debug_node         — diagnoses stderr, rewrites cell
+│   │   ├── graph.py             # compiled LangGraph graph; routing logic:
+│   │   │                        #   dry_run=True  → build_context→plan→generate→END
+│   │   │                        #   dry_run=False → ...→execute↔debug→END/failed
+│   │   ├── sandbox.py           # code execution backend:
+│   │   │                        #   replays all prior successful cells (stdout suppressed)
+│   │   │                        #   then runs the new cell so variables are in scope;
+│   │   │                        #   local: subprocess with memory limit
+│   │   │                        #   cluster: Apptainer container
+│   │   └── magic.py             # IPython/Jupyter magic extension (%agent, %agent_reset,
+│   │                            #   %agent_status); registers pre/post_run_cell hooks
+│   │                            #   to capture cell stdout and sync it to the session
+│   ├── api/
+│   │   ├── main.py              # FastAPI server; in-memory session store;
+│   │   │                        #   POST /sessions/{id}/query accepts execute:bool
+│   │   │                        #   (false → dry_run, inserts code without sandbox)
+│   │   └── models.py            # API request/response Pydantic models
+│   └── ui/
+│       └── terminal.py          # Rich terminal UI; REPL with syntax highlighting,
+│                                #   :history / :context / :clear commands
+│
+├── notebooks/
+│   ├── churn_analysis.ipynb     # demo notebook: loads churn.csv, uses %agent
+│   └── agent_interactive.ipynb  # helper notebook with ask() / seed() functions
+│
+├── data/
+│   ├── churn.csv                # 300-row synthetic customer churn dataset
+│   │                            #   (age, tenure, contract_type, monthly_charges, …)
+│   └── aita_results.csv         # AITA Reddit post dataset with author_gender, verdict
+│
+├── examples/
+│   └── churn_analysis.py        # CLI script: seeds context cells, runs 6 queries
+│
+├── sandbox/
+│   └── Apptainer.def            # frozen Python 3.10 container definition (cluster)
+│
+├── fine_tuning/
+│   ├── prepare_data.py          # formats jupyter-agent-dataset for QLoRA training
+│   ├── train.py                 # SFTTrainer with QLoRA (4-bit, rank-16)
+│   └── config.yaml              # hyperparameters: lr, batch size, epochs, etc.
+│
+└── tests/
+    ├── test_agent.py            # node unit tests (mock LLM) + graph integration test
+    ├── test_sandbox_state.py    # sandbox prior-cell replay + dry_run mode
+    ├── test_cell_output_context.py  # stdout capture hooks, context rendering,
+    │                            #   generate_node receives prior cell outputs
+    └── test_import_dedup.py     # agent skips re-importing already-imported libraries
 ```
 
 ---
@@ -113,43 +258,36 @@ debug             ← DebugPatch: diagnose stderr → rewrite cell
 ## FastAPI endpoints
 
 | Method | Path | Description |
-|--------|------|-------------|
-| GET  | `/health` | Liveness check |
-| POST | `/sessions` | Create a new notebook session |
-| GET  | `/sessions/{id}` | Get session state |
-| DELETE | `/sessions/{id}` | Delete session |
-| POST | `/sessions/{id}/cells` | Push an already-executed cell into context |
-| POST | `/sessions/{id}/query` | Run the full agent loop for one query |
+|---|---|---|
+| `GET` | `/health` | Liveness check |
+| `POST` | `/sessions` | Create a new notebook session |
+| `GET` | `/sessions/{id}` | Get session state (cells, schemas) |
+| `DELETE` | `/sessions/{id}` | Delete session |
+| `POST` | `/sessions/{id}/cells` | Push an already-executed cell into context |
+| `POST` | `/sessions/{id}/query` | Run the agent loop for one query |
 
----
+`POST /sessions/{id}/query` body:
 
-## Fine-tuning
-
-```bash
-# 1. Prepare dataset (filters benchmark overlap, formats chat template)
-uv run --extra train python fine_tuning/prepare_data.py
-
-# 2. Train (requires GPU node with bitsandbytes + CUDA)
-uv run --extra train python fine_tuning/train.py
+```json
+{
+  "query": "plot churn rate by contract type",
+  "execute": false
+}
 ```
 
-Trained adapter is saved to `checkpoints/qwen3-4b-ds-agent/final/`.  
-Point `LORA_ADAPTER_PATH` in `.env` to that directory — `serve_model.sh`  
-will load it automatically.
+`execute: true` (default) runs the full generate → sandbox loop and returns stdout.  
+`execute: false` returns generated code immediately without running it — used by the Jupyter magic.
 
----
+Response:
 
-## Cluster (Tillicum) deployment
-
-```bash
-# Build the Apptainer image once
-bash scripts/build_sandbox.sh
-
-# In .env:
-USE_APPTAINER=true
-APPTAINER_SIF=sandbox/ds_agent.sif
-
-bash scripts/start.sh
+```json
+{
+  "session_id": "...",
+  "status": "done",
+  "final_code": "import matplotlib.pyplot as plt\n...",
+  "stdout": "...",
+  "debug_attempts": 0
+}
 ```
 
 ---
@@ -157,5 +295,40 @@ bash scripts/start.sh
 ## Tests
 
 ```bash
-uv run pytest -v
+uv run --extra dev python -m pytest -v
 ```
+
+43 tests across four files covering: sandbox isolation, prior-cell state replay, dry-run routing, stdout capture hooks, context rendering, import deduplication, and end-to-end graph execution with mocked LLM.
+
+---
+
+## Fine-tuning
+
+Trains a QLoRA adapter on the `jupyter-agent-dataset` to make the base Qwen3-4B model more reliably emit well-structured JSON responses.
+
+```bash
+# 1. Prepare dataset
+uv run --extra train python fine_tuning/prepare_data.py
+
+# 2. Train  (requires Linux + CUDA GPU)
+uv run --extra train python fine_tuning/train.py
+```
+
+The adapter is saved to `checkpoints/qwen3-4b-ds-agent/final/`. Set `LORA_ADAPTER_PATH` in `.env` and `serve_model.sh` will load it automatically via `--lora-modules`.
+
+---
+
+## Cluster (Tillicum) deployment
+
+```bash
+# Build the sandbox image once (requires Apptainer)
+bash scripts/build_sandbox.sh
+
+# .env additions
+USE_APPTAINER=true
+APPTAINER_SIF=sandbox/ds_agent.sif
+
+bash scripts/start.sh
+```
+
+The Apptainer container pins Python 3.10 with the full DS stack (pandas, scikit-learn, etc.) so generated code runs in a reproducible, isolated environment even if the host has a different Python installation.

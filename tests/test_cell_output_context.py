@@ -245,14 +245,15 @@ def test_build_notebook_context_stdout_truncated_at_1500():
     from src.agent.prompts import build_notebook_context
     from src.agent.schemas import NotebookCell
 
-    long_output = "x" * 2000
+    # Use a string whose tail is uniquely identifiable: 1500 "a"s then 500 "Z"s.
+    # After truncation at 1500 the "Z" section must not appear.
+    long_output = "a" * 1500 + "Z" * 500
     cells = [
         NotebookCell(cell_id=0, source="pass", stdout=long_output, stderr="", success=True)
     ]
     ctx = build_notebook_context(cells, [], None)
     assert "…" in ctx
-    # The truncated output should be at most 1500 chars + "…"
-    assert long_output[1500:] not in ctx
+    assert "Z" not in ctx      # everything past position 1500 was cut
 
 
 def test_build_notebook_context_no_stdout_when_empty():
