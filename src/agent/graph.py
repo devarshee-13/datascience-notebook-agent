@@ -7,13 +7,29 @@ from typing import Literal
 from langgraph.graph import END, START, StateGraph
 
 from src.agent.nodes import (
+    build_context_node,
     debug_node,
     execute_node,
-    extract_schemas_node,
     generate_node,
     plan_node,
 )
 from src.agent.state import AgentState
+
+
+def _route_after_generate(state: AgentState) -> Literal["execute", "__end__"]:
+    """Skip execution when caller requested dry_run (e.g. Jupyter magic)."""
+    if state.get("dry_run", False):
+        return "__end__"
+    return "execute"
+
+
+def _dry_run_finalise(state: AgentState) -> dict:
+    """Promote generated code to final_code so the caller can surface it."""
+    cell = state.get("generated_cell")
+    return {
+        "final_code": cell.code if cell else "",
+        "status": "done",
+    }
 
 
 def _route_after_execute(
@@ -42,17 +58,26 @@ def _fail_node(state: AgentState) -> dict:
 def build_graph() -> StateGraph:
     g = StateGraph(AgentState)
 
-    g.add_node("extract_schemas", extract_schemas_node)
+    g.add_node("build_context",   build_context_node)
     g.add_node("plan",            plan_node)
     g.add_node("generate",        generate_node)
+    g.add_node("dry_run_end",     _dry_run_finalise)
     g.add_node("execute",         execute_node)
     g.add_node("debug",           debug_node)
     g.add_node("failed",          _fail_node)
 
-    g.add_edge(START,             "extract_schemas")
-    g.add_edge("extract_schemas", "plan")
+    g.add_edge(START,             "build_context")
+    g.add_edge("build_context",   "plan")
     g.add_edge("plan",            "generate")
-    g.add_edge("generate",        "execute")
+    g.add_conditional_edges(
+        "generate",
+        _route_after_generate,
+        {
+            "__end__":  "dry_run_end",
+            "execute":  "execute",
+        },
+    )
+    g.add_edge("dry_run_end", END)
     g.add_conditional_edges(
         "execute",
         _route_after_execute,

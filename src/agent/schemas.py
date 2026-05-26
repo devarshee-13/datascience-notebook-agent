@@ -7,6 +7,26 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 
 
+class QueryIntent(str, Enum):
+    data_loading   = "data_loading"
+    exploration    = "exploration"
+    visualization  = "visualization"
+    preprocessing  = "preprocessing"
+    modeling       = "modeling"
+    evaluation     = "evaluation"
+    general        = "general"
+
+
+class SessionContext(BaseModel):
+    """Lightweight context snapshot built before the plan node runs."""
+    has_data: bool = False
+    query_intent: QueryIntent = QueryIntent.general
+    available_variables: List[str] = []
+    imported_libraries: List[str] = []
+    data_sources: List[str] = []        # file paths / seaborn:<name> / url
+    suggested_libraries: List[str] = []
+
+
 class PlanStep(BaseModel):
     step: int
     description: str = Field(description="One-sentence description of what this step does")
@@ -16,7 +36,7 @@ class PlanStep(BaseModel):
 class AgentPlan(BaseModel):
     """Structured plan produced by the Plan node."""
 
-    reasoning: str = Field(description="Brief analysis of the user query and notebook state")
+    reasoning: str = Field(default="", description="Brief analysis of the user query and notebook state")
     steps: List[PlanStep] = Field(description="Ordered list of implementation steps")
     variables_needed: List[str] = Field(
         default_factory=list,
@@ -31,29 +51,20 @@ class AgentPlan(BaseModel):
 class GeneratedCell(BaseModel):
     """A single executable notebook cell produced by the Generate node."""
 
-    reasoning: str = Field(description="Concise explanation of implementation choices")
-    imports: List[str] = Field(
-        default_factory=list,
-        description="Any new import statements required (can be empty if already imported)",
-    )
+    model_config = {"extra": "ignore"}
+
+    reasoning: str = Field(default="", description="Concise explanation of implementation choices")
     code: str = Field(
-        description="Complete, self-contained Python code for this notebook cell. "
+        description="Complete, self-contained Python code for this notebook cell, "
+        "including all import statements at the top. "
         "Must be valid Python 3.10+ with no ellipsis or placeholders."
     )
-
-
-class DebugAction(str, Enum):
-    fix_logic = "fix_logic"
-    fix_imports = "fix_imports"
-    fix_types = "fix_types"
-    fix_api = "fix_api"        # wrong library API / deprecated method
-    give_up = "give_up"
 
 
 class DebugPatch(BaseModel):
     """Structured debug response — categorises the error and rewrites the cell."""
 
-    error_category: DebugAction
+    error_category: str = Field(description="Short label for the error type, e.g. fix_logic, fix_syntax, fix_imports")
     root_cause: str = Field(description="One-sentence diagnosis of the error")
     code: str = Field(description="Corrected Python code for the notebook cell")
 

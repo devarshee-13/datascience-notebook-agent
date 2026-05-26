@@ -37,18 +37,52 @@ bash "$SCRIPT_DIR/serve_model.sh" > "$ROOT/logs/vllm.log" 2>&1 &
 VLLM_PID=$!
 echo "  PID $VLLM_PID  (logs → logs/vllm.log)"
 
-# wait for vllm to be ready
-echo "  Waiting for vllm on port $VLLM_PORT…"
-for i in $(seq 1 60); do
-    if curl -sf "http://localhost:$VLLM_PORT/health" > /dev/null 2>&1; then
-        echo "  ✓ vllm ready"
-        break
-    fi
-    sleep 3
-    if [[ $i -eq 60 ]]; then
-        echo "  ✗ vllm failed to start after 180s. Check logs/vllm.log"
+# Phase 1: wait for the HTTP server to bind and report its model ID.
+# /v1/models is pre-populated on mlx_lm before weights finish loading, but it
+# at least confirms the process started and gives us the model ID we need.
+echo "  Waiting for model server on port ${VLLM_PORT} to start…"
+PROBE_MODEL=""
+for i in $(seq 1 30); do
+    PROBE_MODEL="$(curl -sf "http://localhost:${VLLM_PORT}/v1/models" 2>/dev/null \
+        | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])" 2>/dev/null \
+        || echo '')"
+    [[ -n "$PROBE_MODEL" ]] && break
+    sleep 2
+    if [[ $i -eq 30 ]]; then
+        echo "  ✗ model server process did not start. Check logs/vllm.log"
         exit 1
     fi
+done
+echo "  Server up, probing model: $PROBE_MODEL"
+
+# Phase 2: send a minimal inference request and wait for it to succeed.
+# This is the only reliable signal that weights are fully loaded — /health and
+# /v1/models both return 200 on mlx_lm while the model is still downloading.
+echo "  Waiting for model to finish loading (first run downloads from HuggingFace)…"
+MAX_WAIT=1800  # 30 min ceiling
+START_TS=$SECONDS
+LAST_REPORT=0
+while true; do
+    elapsed=$(( SECONDS - START_TS ))
+    remaining=$(( MAX_WAIT - elapsed ))
+    if [[ $remaining -le 0 ]]; then
+        echo "  ✗ model not ready after ${MAX_WAIT}s. Check logs/vllm.log"
+        exit 1
+    fi
+    if curl -sf --max-time "$remaining" \
+            "http://localhost:${VLLM_PORT}/v1/chat/completions" \
+            -H "Content-Type: application/json" \
+            -d "{\"model\":\"$PROBE_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}" \
+            2>/dev/null | grep -q '"object"'; then
+        echo "  ✓ model ready (${elapsed}s)"
+        break
+    fi
+    elapsed=$(( SECONDS - START_TS ))
+    if (( elapsed - LAST_REPORT >= 60 )); then
+        echo "  still waiting ${elapsed}s… (check logs/vllm.log for download progress)"
+        LAST_REPORT=$elapsed
+    fi
+    sleep 5
 done
 
 # ── 2. FastAPI agent server ───────────────────────────────────────────────────
@@ -63,7 +97,7 @@ uv run uvicorn src.api.main:app \
 API_PID=$!
 echo "  PID $API_PID  (logs → logs/api.log)"
 
-echo "  Waiting for agent API on port $AGENT_PORT…"
+echo "  Waiting for agent API on port ${AGENT_PORT}…"
 for i in $(seq 1 20); do
     if curl -sf "http://$AGENT_HOST:$AGENT_PORT/health" > /dev/null 2>&1; then
         echo "  ✓ agent API ready at http://$AGENT_HOST:$AGENT_PORT"

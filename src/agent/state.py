@@ -14,6 +14,7 @@ from src.agent.schemas import (
     ExecutionResult,
     GeneratedCell,
     NotebookCell,
+    SessionContext,
 )
 
 
@@ -23,6 +24,7 @@ class AgentState(TypedDict):
     notebook_cells: List[NotebookCell]          # previously executed cells
     dataframe_schemas: List[DataFrameSchema]    # auto-extracted df metadata
     user_query: str
+    session_context: Optional[SessionContext]   # built by build_context_node
 
     # ── per-turn working state ────────────────────────────────────────────────
     plan: Optional[AgentPlan]
@@ -34,6 +36,9 @@ class AgentState(TypedDict):
 
     # ── message history (LangGraph managed) ──────────────────────────────────
     messages: Annotated[List[BaseMessage], add_messages]
+
+    # ── execution mode ───────────────────────────────────────────────────────
+    dry_run: bool                        # True → stop after generate (no sandbox)
 
     # ── terminal state ────────────────────────────────────────────────────────
     final_code: Optional[str]           # accepted, executed cell source

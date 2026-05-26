@@ -24,6 +24,7 @@ class SessionResponse(BaseModel):
 class QueryRequest(BaseModel):
     query: str
     stream: bool = False     # SSE streaming (not yet implemented; placeholder)
+    execute: bool = True     # False → stop after generate, return code without running it
 
 
 class QueryResponse(BaseModel):

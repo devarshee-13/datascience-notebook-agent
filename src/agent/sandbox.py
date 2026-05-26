@@ -10,29 +10,16 @@ import os
 import resource
 import sys
 import tempfile
-import textwrap
 from pathlib import Path
 
 from src.agent.schemas import ExecutionResult
 
-TIMEOUT_S: int = int(os.getenv("SANDBOX_TIMEOUT", "30"))
+TIMEOUT_S: int = int(os.getenv("SANDBOX_TIMEOUT", "60"))
 MEMORY_MB: int = int(os.getenv("SANDBOX_MEMORY_MB", "2048"))
 USE_APPTAINER: bool = os.getenv("USE_APPTAINER", "false").lower() == "true"
 APPTAINER_SIF: str = os.getenv("APPTAINER_SIF", "sandbox/ds_agent.sif")
 
-# Boilerplate prepended to every cell so variables from prior cells are available.
-_CONTEXT_TEMPLATE = textwrap.dedent("""\
-    import sys, os
-    # restore pickled session namespace (injected by sandbox runner)
-    _ns_path = os.environ.get("AGENT_NS_PATH", "")
-    if _ns_path and os.path.exists(_ns_path):
-        import pickle
-        with open(_ns_path, "rb") as _f:
-            _restored = pickle.load(_f)
-        globals().update(_restored)
-        del _restored, _f
-    del _ns_path
-""")
+_CELL_SEPARATOR = "\n# ── prior cell ──\n"
 
 
 def _memory_limit_preexec(memory_mb: int):
@@ -42,40 +29,53 @@ def _memory_limit_preexec(memory_mb: int):
         resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
 
 
+_SUPPRESS_OUTPUT = """\
+import sys as _sys, io as _io
+_sys.stdout = _io.StringIO()
+_sys.stderr = _io.StringIO()
+"""
+_RESTORE_OUTPUT = """\
+_sys.stdout = _sys.__stdout__
+_sys.stderr = _sys.__stderr__
+"""
+
+
+def _build_script(prior_sources: list[str], code: str) -> str:
+    """Replay prior cells (stdout suppressed) then run the new cell normally."""
+    if not prior_sources:
+        return code
+    prior_block = _CELL_SEPARATOR.join(src.strip() for src in prior_sources if src.strip())
+    return f"{_SUPPRESS_OUTPUT}{prior_block}\n{_RESTORE_OUTPUT}\n# ── new cell ──\n{code}"
+
+
 async def execute_code(
     code: str,
-    namespace_path: str | None = None,
+    prior_sources: list[str] | None = None,
     timeout: int = TIMEOUT_S,
     memory_mb: int = MEMORY_MB,
 ) -> ExecutionResult:
-    """Execute *code* in an isolated subprocess and return stdout/stderr."""
+    """Execute *code* in an isolated subprocess, replaying *prior_sources* first."""
+    script = _build_script(prior_sources or [], code)
     if USE_APPTAINER:
-        return await _execute_apptainer(code, namespace_path, timeout, memory_mb)
-    return await _execute_subprocess(code, namespace_path, timeout, memory_mb)
+        return await _execute_apptainer(script, timeout, memory_mb)
+    return await _execute_subprocess(script, timeout, memory_mb)
 
 
 async def _execute_subprocess(
-    code: str,
-    namespace_path: str | None,
+    script: str,
     timeout: int,
     memory_mb: int,
 ) -> ExecutionResult:
     with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
-        f.write(_CONTEXT_TEMPLATE)
-        f.write("\n\n")
-        f.write(code)
+        f.write(script)
         script_path = f.name
-
-    env = os.environ.copy()
-    if namespace_path:
-        env["AGENT_NS_PATH"] = namespace_path
 
     try:
         proc = await asyncio.create_subprocess_exec(
             sys.executable, script_path,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=env,
+            env=os.environ.copy(),
             preexec_fn=lambda: _memory_limit_preexec(memory_mb),
         )
         try:
@@ -104,30 +104,19 @@ async def _execute_subprocess(
 
 
 async def _execute_apptainer(
-    code: str,
-    namespace_path: str | None,
+    script: str,
     timeout: int,
     memory_mb: int,
 ) -> ExecutionResult:
     """Run cell inside an Apptainer container (Tillicum cluster path)."""
     with tempfile.NamedTemporaryFile(suffix=".py", mode="w", delete=False) as f:
-        f.write(_CONTEXT_TEMPLATE)
-        f.write("\n\n")
-        f.write(code)
+        f.write(script)
         script_path = f.name
-
-    ns_bind = []
-    env_flag = []
-    if namespace_path:
-        ns_bind = ["--bind", f"{namespace_path}:{namespace_path}"]
-        env_flag = ["--env", f"AGENT_NS_PATH={namespace_path}"]
 
     cmd = [
         "apptainer", "exec",
         "--containall",
         "--bind", f"{script_path}:{script_path}",
-        *ns_bind,
-        *env_flag,
         APPTAINER_SIF,
         "python3", script_path,
     ]

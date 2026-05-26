@@ -18,6 +18,8 @@ from src.agent.schemas import (
     ExecutionResult,
     GeneratedCell,
     NotebookCell,
+    QueryIntent,
+    SessionContext,
 )
 from src.agent.state import AgentState
 
@@ -27,12 +29,17 @@ logger = logging.getLogger(__name__)
 # ── LLM factory ──────────────────────────────────────────────────────────────
 
 def _make_llm(temperature: float = 0.0) -> ChatOpenAI:
-    import os
+    import os, sys
+    if sys.platform == "darwin":
+        model = os.getenv("MLX_MODEL", "mlx-community/Qwen3-4B-8bit")
+    else:
+        model = os.getenv("VLLM_MODEL", "Qwen/Qwen3-4B")
     return ChatOpenAI(
         base_url=os.getenv("VLLM_BASE_URL", "http://localhost:8001/v1"),
-        model=os.getenv("VLLM_MODEL", "Qwen/Qwen3-4B"),
+        model=model,
         api_key="not-needed",
         temperature=temperature,
+        max_tokens=4096,
     )
 
 
@@ -51,32 +58,100 @@ def _notebook_context(state: AgentState) -> str:
     return P.build_notebook_context(
         state.get("notebook_cells", []),
         state.get("dataframe_schemas", []),
+        state.get("session_context"),
     )
 
 
-# ── Node: extract_schemas ─────────────────────────────────────────────────────
+# ── Node: build_context ───────────────────────────────────────────────────────
 
-async def extract_schemas_node(state: AgentState) -> dict:
+async def build_context_node(state: AgentState) -> dict:
     """
-    Parse the most recent notebook cells for DataFrame definitions and
-    populate dataframe_schemas.  This runs a quick heuristic scan — no LLM call.
+    Scan notebook history for deterministic facts (imports, variables, data sources,
+    df schemas), then ask the LLM to infer query intent and suggested libraries.
     """
+    cells: list[NotebookCell] = state.get("notebook_cells", [])
+    query: str = state.get("user_query", "")
+
     schemas: list[DataFrameSchema] = list(state.get("dataframe_schemas", []))
-    existing_names = {s.name for s in schemas}
+    schema_names = {s.name for s in schemas}
 
-    for cell in state.get("notebook_cells", []):
+    available_variables: list[str] = []
+    imported_libraries: list[str] = []
+    data_sources: list[str] = []
+
+    for cell in cells:
         if not cell.success:
             continue
-        # look for patterns like: df = pd.read_csv(…) or df = pd.DataFrame(…)
-        for m in re.finditer(r"(\w+)\s*=\s*pd\.(read_\w+|DataFrame)\(", cell.source):
-            varname = m.group(1)
-            if varname in existing_names:
-                continue
-            # Try to extract schema from stdout if printed (e.g. df.dtypes or df.info())
-            schemas.append(DataFrameSchema(name=varname, columns=[], dtypes={}))
-            existing_names.add(varname)
+        src = cell.source
 
-    return {"dataframe_schemas": schemas, "status": "planning"}
+        for m in re.finditer(r"^(?:import\s+(\S+)|from\s+(\S+)\s+import)", src, re.MULTILINE):
+            lib = (m.group(1) or m.group(2) or "").split(".")[0]
+            if lib and lib not in imported_libraries:
+                imported_libraries.append(lib)
+
+        _skip = {"True", "False", "None", "self"}
+        for m in re.finditer(r"^([A-Za-z_]\w*)\s*=", src, re.MULTILINE):
+            var = m.group(1)
+            if var not in _skip and var not in available_variables:
+                available_variables.append(var)
+
+        for m in re.finditer(
+            r"""['"]([\w./\\-]+\.(?:csv|xlsx|xls|json|parquet|tsv|feather))['""]""", src
+        ):
+            path = m.group(1)
+            if path not in data_sources:
+                data_sources.append(path)
+
+        for m in re.finditer(r"""sns\.load_dataset\(['"]([\w-]+)['"]\)""", src):
+            entry = f"seaborn:{m.group(1)}"
+            if entry not in data_sources:
+                data_sources.append(entry)
+
+        for m in re.finditer(r"(\w+)\s*=\s*(?:pd\.(read_\w+|DataFrame)|sns\.load_dataset)\(", src):
+            varname = m.group(1)
+            if varname in schema_names:
+                continue
+            schemas.append(DataFrameSchema(name=varname, columns=[], dtypes={}))
+            schema_names.add(varname)
+
+    has_data = bool(schemas) or bool(data_sources)
+
+    # ── LLM inference for intent + suggested libraries ────────────────────────
+    llm = _make_llm(temperature=0.0)
+    summary_parts = [f'User query: "{query}"']
+    if available_variables:
+        summary_parts.append(f"Variables in scope: {', '.join(available_variables)}")
+    if data_sources:
+        summary_parts.append(f"Data sources: {', '.join(data_sources)}")
+    if imported_libraries:
+        summary_parts.append(f"Already imported: {', '.join(imported_libraries)}")
+    if not has_data:
+        summary_parts.append("No dataset is currently loaded.")
+
+    llm_response = await llm.ainvoke([
+        SystemMessage(content=P.SYSTEM_BUILD_CONTEXT),
+        HumanMessage(content="\n".join(summary_parts)),
+    ])
+
+    intent = QueryIntent.general
+    suggested_libraries: list[str] = []
+    try:
+        data = _extract_json(llm_response.content)
+        intent = QueryIntent(data.get("query_intent", "general"))
+        suggested_libraries = data.get("suggested_libraries", [])
+    except Exception as exc:
+        logger.warning("build_context LLM parse failed: %s", exc)
+
+    ctx = SessionContext(
+        has_data=has_data,
+        query_intent=intent,
+        available_variables=available_variables,
+        imported_libraries=imported_libraries,
+        data_sources=data_sources,
+        suggested_libraries=suggested_libraries,
+    )
+
+    return {"dataframe_schemas": schemas, "session_context": ctx, "status": "planning"}
 
 
 # ── Node: plan ────────────────────────────────────────────────────────────────
@@ -136,8 +211,9 @@ async def generate_node(state: AgentState) -> dict:
         cell = GeneratedCell(**data)
     except Exception as exc:
         logger.warning("Generate parse failed: %s", exc)
-        # Fall back: treat the entire raw output as code
-        cell = GeneratedCell(reasoning="(parse error)", code=raw)
+        # Strip any JSON-looking text so we don't surface raw schema as code
+        code_candidate = re.sub(r"\{.*\}", "", raw, flags=re.DOTALL).strip()
+        cell = GeneratedCell(reasoning="(parse error)", code=code_candidate)
 
     return {"generated_cell": cell, "status": "executing"}
 
@@ -154,8 +230,8 @@ async def execute_node(state: AgentState) -> dict:
             "status": "debugging",
         }
 
-    code = "\n".join(cell.imports) + ("\n\n" if cell.imports else "") + cell.code
-    result = await execute_code(code)
+    prior_sources = [c.source for c in state.get("notebook_cells", []) if c.success]
+    result = await execute_code(cell.code, prior_sources=prior_sources)
 
     updates: dict = {"execution_result": result}
 
@@ -166,14 +242,14 @@ async def execute_node(state: AgentState) -> dict:
         cells.append(
             NotebookCell(
                 cell_id=new_id,
-                source=code,
+                source=cell.code,
                 stdout=result.stdout,
                 stderr=result.stderr,
                 success=True,
             )
         )
         updates["notebook_cells"] = cells
-        updates["final_code"] = code
+        updates["final_code"] = cell.code
         updates["status"] = "done"
     else:
         updates["status"] = "debugging"
@@ -223,7 +299,6 @@ async def debug_node(state: AgentState) -> dict:
     # Overwrite generated_cell.code with the patched version
     patched_cell = GeneratedCell(
         reasoning=f"[debug attempt {state.get('debug_attempts', 0) + 1}] {patch.root_cause}",
-        imports=cell.imports if cell else [],
         code=patch.code,
     )
 

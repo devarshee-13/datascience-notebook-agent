@@ -49,6 +49,7 @@ def _base_state() -> AgentState:
         "notebook_cells": [],
         "dataframe_schemas": [],
         "user_query": "Print hello world",
+        "session_context": None,
         "plan": None,
         "generated_cell": None,
         "execution_result": None,
@@ -56,6 +57,7 @@ def _base_state() -> AgentState:
         "debug_attempts": 0,
         "max_debug_attempts": 3,
         "messages": [],
+        "dry_run": False,
         "final_code": None,
         "agent_error": None,
         "status": "planning",
@@ -109,7 +111,7 @@ async def test_generate_node_parses_json():
 async def test_execute_node_success():
     state = _base_state()
     state["generated_cell"] = GeneratedCell(
-        reasoning="test", imports=[], code="x = 1 + 1\nprint(x)"
+        reasoning="test", code="x = 1 + 1\nprint(x)"
     )
 
     updates = await nodes.execute_node(state)
@@ -124,7 +126,7 @@ async def test_execute_node_success():
 async def test_execute_node_failure_increments_debug():
     state = _base_state()
     state["generated_cell"] = GeneratedCell(
-        reasoning="test", imports=[], code="raise ValueError('oops')"
+        reasoning="test", code="raise ValueError('oops')"
     )
 
     updates = await nodes.execute_node(state)
@@ -140,19 +142,23 @@ async def test_full_graph_simple_query():
     """End-to-end: agent generates and executes a trivial cell without debug."""
     from src.agent.graph import agent_graph
 
+    # build_context node LLM response
+    ctx_json = '{"query_intent":"general","suggested_libraries":[]}'
     plan_json = (
         '{"reasoning":"print","steps":[{"step":1,"description":"print x",'
         '"imports_needed":[]}],"variables_needed":[],"variables_produced":["x"]}'
     )
-    gen_json = '{"reasoning":"ok","imports":[],"code":"x = 42\nprint(x)"}'
+    # Use a single-line code string to avoid JSON parse issues with literal newlines
+    gen_json = '{"reasoning":"ok","code":"x = 42; print(x)"}'
 
-    plan_response = MagicMock(); plan_response.content = plan_json
-    gen_response = MagicMock(); gen_response.content = gen_json
+    responses = [ctx_json, plan_json, gen_json]
+    call_idx = {"n": 0}
 
-    call_count = {"n": 0}
     async def fake_ainvoke(messages, **_):
-        call_count["n"] += 1
-        return plan_response if call_count["n"] == 1 else gen_response
+        r = MagicMock()
+        r.content = responses[call_idx["n"] % len(responses)]
+        call_idx["n"] += 1
+        return r
 
     with patch.object(nodes, "_make_llm") as mock_llm_factory:
         mock_llm = AsyncMock()
@@ -164,6 +170,7 @@ async def test_full_graph_simple_query():
             "notebook_cells": [],
             "dataframe_schemas": [],
             "user_query": "Compute x = 42 and print it.",
+            "session_context": None,
             "plan": None,
             "generated_cell": None,
             "execution_result": None,
@@ -171,6 +178,7 @@ async def test_full_graph_simple_query():
             "debug_attempts": 0,
             "max_debug_attempts": 3,
             "messages": [],
+            "dry_run": False,
             "final_code": None,
             "agent_error": None,
             "status": "planning",

@@ -47,14 +47,12 @@ app = FastAPI(
 
 
 # ── health ────────────────────────────────────────────────────────────────────
-
 @app.get("/health", response_model=HealthResponse)
 async def health():
     return HealthResponse()
 
 
 # ── sessions ──────────────────────────────────────────────────────────────────
-
 @app.post("/sessions", response_model=SessionResponse)
 async def create_session(req: CreateSessionRequest):
     sid = req.session_id or str(uuid.uuid4())
@@ -86,7 +84,6 @@ async def delete_session(session_id: str):
 
 
 # ── cells (context management) ────────────────────────────────────────────────
-
 @app.post("/sessions/{session_id}/cells", response_model=SessionResponse)
 async def add_cell(session_id: str, req: AddCellRequest):
     """Manually push an already-executed cell into the session context."""
@@ -107,7 +104,6 @@ async def add_cell(session_id: str, req: AddCellRequest):
 
 
 # ── query ─────────────────────────────────────────────────────────────────────
-
 @app.post("/sessions/{session_id}/query", response_model=QueryResponse)
 async def run_query(session_id: str, req: QueryRequest):
     """Run the full Plan→Generate→Execute→Debug loop for one user query."""
@@ -117,6 +113,7 @@ async def run_query(session_id: str, req: QueryRequest):
     initial_state = {
         **sess,
         "user_query": req.query,
+        "dry_run": not req.execute,
         "plan": None,
         "generated_cell": None,
         "execution_result": None,
@@ -156,7 +153,6 @@ async def run_query(session_id: str, req: QueryRequest):
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
-
 def _require_session(session_id: str):
     if session_id not in _sessions:
         raise HTTPException(status_code=404, detail="Session not found")
