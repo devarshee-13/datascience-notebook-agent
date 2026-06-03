@@ -191,7 +191,7 @@ async def plan_node(state: AgentState) -> dict:
 # ── Node: generate ────────────────────────────────────────────────────────────
 
 async def generate_node(state: AgentState) -> dict:
-    llm = _make_llm(temperature=0.2)
+    llm = _make_llm(temperature=0.0)
     ctx = _notebook_context(state)
     plan_json = state["plan"].model_dump_json() if state.get("plan") else "{}"
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import os
 import textwrap
+import traceback
 from typing import Any
 
 import httpx
@@ -21,10 +22,12 @@ API_URL = os.getenv("AGENT_API_URL", "http://127.0.0.1:8000")
 # Cells containing these prefixes are skipped when syncing to the agent
 _SKIP_PREFIXES = ("%", "!", "get_ipython", "# %%", "# In[")
 
-# ── per-kernel stdout capture ─────────────────────────────────────────────────
-# Maps IPython execution_count → captured stdout text for that cell.
+# ── per-kernel cell capture ─────────────────────────────────────────────────
+# Maps IPython execution_count → captured stdout / stderr / success for that cell.
 # Populated by the pre/post_run_cell hooks registered in load_ipython_extension.
 _cell_outputs: dict[int, str] = {}
+_cell_stderr: dict[int, str] = {}
+_cell_success: dict[int, bool] = {}
 _capture_state: dict[str, Any] = {"buf": None, "real_stdout": None}
 
 
@@ -70,7 +73,7 @@ def _pre_run_cell(info: Any) -> None:
 
 
 def _post_run_cell(result: Any) -> None:
-    """Restore sys.stdout and persist captured text + expression repr."""
+    """Restore sys.stdout and persist captured stdout, stderr, and success."""
     import sys
     if _capture_state["real_stdout"] is not None:
         sys.stdout = _capture_state["real_stdout"]
@@ -89,7 +92,27 @@ def _post_run_cell(result: Any) -> None:
             captured = (captured.rstrip() + "\n" + r).strip() if captured.strip() else r
 
     ec = getattr(result, "execution_count", None)
-    if ec is not None and captured:
+    if ec is None:
+        return
+
+    err_before = getattr(result, "error_before_exec", None)
+    err_in = getattr(result, "error_in_exec", None)
+    if not isinstance(err_before, BaseException):
+        err_before = None
+    if not isinstance(err_in, BaseException):
+        err_in = None
+    success = err_before is None and err_in is None
+    _cell_success[ec] = success
+
+    stderr_text = ""
+    if not success:
+        exc = err_in or err_before
+        stderr_text = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+    _cell_stderr[ec] = stderr_text
+
+    if captured:
         _cell_outputs[ec] = captured
 
 
@@ -126,9 +149,16 @@ class DSAgentMagic(Magics):
             if not src or any(src.startswith(p) for p in _SKIP_PREFIXES):
                 continue
             stdout = _cell_outputs.get(i, "")
+            stderr = _cell_stderr.get(i, "")
+            success = _cell_success.get(i, True)
             self._client.post(
                 f"/sessions/{sid}/cells",
-                json={"source": src, "stdout": stdout, "stderr": "", "success": True},
+                json={
+                    "source": src,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "success": success,
+                },
             ).raise_for_status()
 
     # ── magics ────────────────────────────────────────────────────────────────
@@ -154,7 +184,7 @@ class DSAgentMagic(Magics):
 
         try:
             resp = self._client.post(
-                f"/sessions/{sid}/query", json={"query": query, "execute": False}
+                f"/sessions/{sid}/query", json={"query": query, "execute": True}
             ).raise_for_status().json()
         except Exception as exc:
             display(Markdown(f"❌ **API error**: `{exc}`"))
@@ -163,7 +193,7 @@ class DSAgentMagic(Magics):
         status = resp.get("status")
         code   = resp.get("final_code", "")
         stdout = resp.get("stdout", "")
-        err    = resp.get("agent_error", "")
+        err = resp.get("agent_error", "") or resp.get("stderr", "")
         debug  = resp.get("debug_attempts", 0)
 
         if status == "done":

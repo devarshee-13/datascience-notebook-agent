@@ -194,10 +194,46 @@ def test_sync_cells_passes_captured_stdout(monkeypatch):
     assert posted[0]["stdout"] == "shape: (100, 5)"
 
 
+def test_sync_cells_passes_failure_metadata(monkeypatch):
+    from src.agent import magic as magic_mod
+
+    magic_mod._cell_outputs.clear()
+    magic_mod._cell_stderr.clear()
+    magic_mod._cell_success.clear()
+    magic_mod._cell_stderr[1] = "ValueError: bad\n"
+    magic_mod._cell_success[1] = False
+
+    posted = []
+
+    class _FakeClient:
+        session_id = "s1"
+
+        def post(self, url, json=None):
+            posted.append(json)
+            r = MagicMock()
+            r.raise_for_status = lambda: r
+            return r
+
+    shell = _make_mock_shell(["raise ValueError('bad')"])
+    instance = magic_mod.DSAgentMagic.__new__(magic_mod.DSAgentMagic)
+    instance.shell = shell
+    instance._client = _FakeClient()
+    instance._session_id = "s1"
+    instance._synced_up_to = 0
+
+    instance._sync_cells()
+
+    assert len(posted) == 1
+    assert posted[0]["success"] is False
+    assert "ValueError" in posted[0]["stderr"]
+
+
 def test_sync_cells_empty_stdout_when_no_capture(monkeypatch):
     from src.agent import magic as magic_mod
 
     magic_mod._cell_outputs.clear()   # no captured output for any cell
+    magic_mod._cell_stderr.clear()
+    magic_mod._cell_success.clear()
 
     posted = []
 

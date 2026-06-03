@@ -26,19 +26,30 @@ from src.agent import nodes
 
 def test_build_script_no_prior():
     script = _build_script([], "print('hi')")
-    assert script == "print('hi')"
+    assert "matplotlib.use('Agg')" in script
+    assert script.endswith("print('hi')")
 
 
 def test_build_script_suppresses_prior_stdout():
     script = _build_script(["print('should be hidden')"], "print('visible')")
     # stdout redirect must appear before the prior cell
     assert "_sys.stdout = _io.StringIO()" in script
+    # stderr must stay on the real stream so failures reach the debug loop
+    assert "_sys.stderr = _io.StringIO()" not in script
     # stdout must be restored before the new cell
     assert "_sys.stdout = _sys.__stdout__" in script
     prior_pos = script.index("should be hidden")
     restore_pos = script.index("_sys.stdout = _sys.__stdout__")
     new_cell_pos = script.index("visible")
     assert prior_pos < restore_pos < new_cell_pos
+
+
+def test_build_script_prior_error_surfaces_on_stderr():
+    """Prior-cell failures must not be swallowed by a stderr redirect."""
+    script = _build_script(["raise ValueError('boom')"], "print('after')")
+    assert "_sys.stderr = _io.StringIO()" not in script
+    assert "finally:" in script
+    assert "    _sys.stdout = _sys.__stdout__" in script
 
 
 def test_build_script_skips_blank_prior_sources():
@@ -101,6 +112,38 @@ async def test_no_prior_sources_unchanged():
     result = await execute_code("print('solo')")
     assert result.success
     assert "solo" in result.stdout
+
+
+@pytest.mark.asyncio
+async def test_prior_cell_error_visible_in_stderr():
+    """Failures during prior-cell replay must appear on subprocess stderr."""
+    result = await execute_code(
+        code="print('never runs')",
+        prior_sources=["raise ValueError('boom')"],
+    )
+    assert not result.success
+    assert "boom" in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_notebook_relative_csv_path(tmp_path, monkeypatch):
+    """Sandbox cwd should resolve paths like ../data/churn.csv from notebooks/."""
+    import os
+    from pathlib import Path
+
+    notebooks = tmp_path / "notebooks"
+    data_dir = tmp_path / "data"
+    notebooks.mkdir()
+    data_dir.mkdir()
+    (data_dir / "sample.csv").write_text("x\n1\n2\n")
+
+    monkeypatch.setenv("SANDBOX_CWD", str(notebooks))
+    result = await execute_code(
+        code="print(len(df))",
+        prior_sources=["import pandas as pd\ndf = pd.read_csv('../data/sample.csv')"],
+    )
+    assert result.success, result.stderr
+    assert "2" in result.stdout
 
 
 # ── execute_node passes prior cells to sandbox ────────────────────────────────
